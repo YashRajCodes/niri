@@ -119,6 +119,27 @@ pub(super) fn compose(base: &[[u16; 4]], ramp: Option<&[u16]>) -> Result<Vec<[u1
     Ok(result)
 }
 
+// A 256-entry LUT selects amdgpu's legacy mode. The driver decodes sRGB
+// before the CTM and encodes it again before applying this table.
+pub(super) fn amd_legacy_gamma(linear: &[[u16; 4]]) -> Vec<[u16; 4]> {
+    (0..256)
+        .map(|i| {
+            let x = i as f64 / 255.;
+            let y = if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            };
+            let pos = y * (linear.len() - 1) as f64;
+            let j = (pos as usize).min(linear.len() - 2);
+            let f = pos - j as f64;
+            std::array::from_fn(|ch| {
+                ((1. - f) * linear[j][ch] as f64 + f * linear[j + 1][ch] as f64).round() as u16
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +179,9 @@ mod tests {
         let matrix = t.matrix.map(|v| {
             (v & (u64::MAX >> 1)) as f64 / 4294967296. * if v >> 63 == 0 { 1. } else { -1. }
         });
+        let legacy = amd_legacy_gamma(&t.gamma);
+        assert_eq!(legacy.len(), 256);
+        let mut legacy_worst = 0f64;
         let mut worst = 0f64;
         for i in 0..17usize.pow(3) {
             let rgb = [i % 17, i / 17 % 17, i / 289].map(|x| (x * 65535 / 16) as u16);
@@ -168,10 +192,19 @@ mod tests {
                     .map(|j| matrix[ch * 3 + j] * lookup(&t.degamma, j, rgb[j] as f64 / 65535.))
                     .sum();
                 let y = lookup(&t.gamma, ch, x);
+                let encoded = if x <= 0.0031308 {
+                    12.92 * x
+                } else {
+                    1.055 * x.powf(1. / 2.4) - 0.055
+                };
+                let approx = lookup(&legacy, ch, encoded);
+                legacy_worst = legacy_worst.max((approx * 65535. - out[0][ch] as f64).abs() / 257.);
                 worst = worst.max((y * 65535. - out[0][ch] as f64).abs() / 257.);
             }
         }
         eprintln!("maximum difference in 8-bit levels: {worst}");
+        eprintln!("AMD legacy maximum difference in 8-bit levels: {legacy_worst}");
+        assert!(legacy_worst < 1.);
         assert!(worst < 1.);
     }
 }

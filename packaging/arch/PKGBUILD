@@ -1,0 +1,39 @@
+pkgname=niri
+pkgver=26.12.0.iccgit.r0
+pkgrel=1
+pkgdesc='Niri with per-output SDR ICC support'
+arch=(x86_64 x86_64_v3 x86_64_v4)
+url='https://github.com/YashRajCodes/niri/tree/feat/icc-support'
+license=(GPL-3.0-or-later)
+provides=(wayland-compositor)
+depends=(bash cairo glib2 glibc lcms2 libdisplay-info libgcc libinput libpipewire libxkbcommon mesa pango pixman seatd systemd-libs xdg-desktop-portal-impl)
+makedepends=(cargo git clang)
+options=(!debug !lto !buildflags)
+source=('niri-icc::git+https://github.com/YashRajCodes/niri.git#branch=feat/icc-support')
+sha256sums=('SKIP')
+
+pkgver() {
+    cd "$srcdir/niri-icc"
+    local version
+    version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml | head -n1)
+    [[ -n $version ]] || return 1
+    printf '%s.iccgit.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short=8 HEAD)"
+}
+
+build() {
+    cd "$srcdir/niri-icc"
+    cargo build --locked --release --bin niri --target-dir target
+}
+package() {
+    cd "$srcdir/niri-icc"
+    local bin=target/release/niri
+    install -Dm755 -t "$pkgdir/usr/bin" "$bin" resources/niri-session
+    install -Dm644 -t "$pkgdir/usr/lib/systemd/user" resources/niri.service resources/niri-shutdown.target
+    install -Dm644 -t "$pkgdir/usr/share/doc/niri" README.md resources/default-config.kdl
+    install -Dm644 -t "$pkgdir/usr/share/wayland-sessions" resources/niri.desktop
+    install -Dm644 -t "$pkgdir/usr/share/xdg-desktop-portal" resources/niri-portals.conf
+    install -d "$pkgdir/usr/share/"{bash-completion/completions,fish/vendor_completions.d,zsh/site-functions}
+    "$bin" completions bash > "$pkgdir/usr/share/bash-completion/completions/niri"
+    "$bin" completions fish > "$pkgdir/usr/share/fish/vendor_completions.d/niri.fish"
+    "$bin" completions zsh > "$pkgdir/usr/share/zsh/site-functions/_niri"
+}

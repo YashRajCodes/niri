@@ -401,7 +401,7 @@ mod icc;
 struct GammaProps {
     crtc: crtc::Handle,
     mode: GammaMode,
-    color: Option<(property::Handle, usize, property::Handle)>,
+    color: Option<(Option<(property::Handle, usize)>, property::Handle)>,
     profile: Option<(String, icc::Transform)>,
     client_ramp: Option<Vec<u16>>,
 }
@@ -2792,10 +2792,17 @@ impl GammaProps {
             }
         };
 
-        let color = degamma
-            .zip(degamma_size)
-            .zip(ctm)
-            .map(|((d, n), c)| (d, n, c));
+        use smithay::reexports::drm::Device as _;
+        let color = match (degamma, degamma_size, ctm) {
+            (Some(d), Some(n), Some(c)) => Some((Some((d, n)), c)),
+            (None, _, Some(c))
+                if gamma_lut_size == Some(4096)
+                    && device.get_driver().is_ok_and(|d| d.name() == "amdgpu") =>
+            {
+                Some((None, c))
+            }
+            _ => None,
+        };
         Ok(Self {
             crtc,
             mode,
@@ -2817,7 +2824,8 @@ impl GammaProps {
         if self.profile.as_ref().map(|p| p.0.as_str()) == path {
             return Ok(());
         }
-        let (_, size, _) = self.color.context("missing DEGAMMA_LUT or CTM")?;
+        let (input, _) = self.color.context("missing DEGAMMA_LUT or CTM")?;
+        let size = input.map_or(4096, |(_, size)| size);
         let next = if let Some(path) = path {
             let profile =
                 lcms2::Profile::new_file(path).with_context(|| format!("opening {path}"))?;
@@ -2844,7 +2852,7 @@ impl GammaProps {
         transform: Option<&icc::Transform>,
         ramp: Option<&[u16]>,
     ) -> anyhow::Result<()> {
-        let (degamma, _, ctm) = self.color.context("missing color properties")?;
+        let (input, ctm) = self.color.context("missing color properties")?;
         let GammaMode::Lut {
             gamma_lut,
             gamma_lut_size,
@@ -2870,14 +2878,18 @@ impl GammaProps {
                 Ok(())
             };
             if let Some(t) = transform {
-                set(degamma, bytemuck::cast_slice_mut(&mut t.degamma.clone()))?;
+                let mut gamma = icc::compose(&t.gamma, ramp)?;
+                if let Some((degamma, _)) = input {
+                    set(degamma, bytemuck::cast_slice_mut(&mut t.degamma.clone()))?;
+                } else {
+                    gamma = icc::amd_legacy_gamma(&gamma);
+                }
                 set(ctm, bytemuck::bytes_of_mut(&mut t.matrix.clone()))?;
-                set(
-                    gamma_lut,
-                    bytemuck::cast_slice_mut(&mut icc::compose(&t.gamma, ramp)?),
-                )?;
+                set(gamma_lut, bytemuck::cast_slice_mut(&mut gamma))?;
             } else {
-                set(degamma, &mut [])?;
+                if let Some((degamma, _)) = input {
+                    set(degamma, &mut [])?;
+                }
                 set(ctm, &mut [])?;
                 let n = gamma_lut_size as usize;
                 let mut data = Vec::new();
