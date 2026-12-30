@@ -63,6 +63,9 @@ pub struct Output {
     pub max_bpc: Option<MaxBpc>,
     #[knuffel(child, unwrap(argument))]
     pub icc_profile: Option<String>,
+    /// Widen SDR primaries from sRGB (0) to the ICC display gamut (1).
+    #[knuffel(child, unwrap(argument))]
+    pub sdr_gamut_wideness: Option<FloatOrInt<0, 1>>,
     #[knuffel(child)]
     pub mode: Option<Mode>,
     #[knuffel(child)]
@@ -110,6 +113,7 @@ impl Default for Output {
             position: None,
             max_bpc: None,
             icc_profile: None,
+            sdr_gamut_wideness: None,
             mode: None,
             modeline: None,
             variable_refresh_rate: None,

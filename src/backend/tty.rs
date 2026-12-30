@@ -1364,8 +1364,11 @@ impl Tty {
 
         // Clear inherited color state if there is no usable profile.
         if let Some(gamma_props) = &mut gamma_props {
-            if let Err(err) = gamma_props.update_profile(&device.drm, config.icc_profile.as_deref())
-            {
+            if let Err(err) = gamma_props.update_profile(
+                &device.drm,
+                config.icc_profile.as_deref(),
+                config.sdr_gamut_wideness.map_or(0., |v| v.0),
+            ) {
                 warn!("cannot apply ICC profile: {err:#}");
             }
             if gamma_props.profile.is_none() {
@@ -2477,9 +2480,11 @@ impl Tty {
                 }
 
                 if let Some(props) = &mut surface.gamma_props {
-                    if let Err(err) =
-                        props.update_profile(&device.drm, config.icc_profile.as_deref())
-                    {
+                    if let Err(err) = props.update_profile(
+                        &device.drm,
+                        config.icc_profile.as_deref(),
+                        config.sdr_gamut_wideness.map_or(0., |v| v.0),
+                    ) {
                         warn!(
                             "cannot apply ICC profile for {}: {err:#}",
                             surface.name.connector
@@ -2820,8 +2825,15 @@ impl GammaProps {
         }
     }
 
-    fn update_profile(&mut self, device: &DrmDevice, path: Option<&str>) -> anyhow::Result<()> {
-        if self.profile.as_ref().map(|p| p.0.as_str()) == path {
+    fn update_profile(
+        &mut self,
+        device: &DrmDevice,
+        path: Option<&str>,
+        wideness: f64,
+    ) -> anyhow::Result<()> {
+        if self.profile.as_ref().map(|p| (p.0.as_str(), p.1.wideness))
+            == path.map(|p| (p, wideness))
+        {
             return Ok(());
         }
         let (input, _) = self.color.context("missing DEGAMMA_LUT or CTM")?;
@@ -2831,7 +2843,7 @@ impl GammaProps {
                 lcms2::Profile::new_file(path).with_context(|| format!("opening {path}"))?;
             Some((
                 path.to_owned(),
-                icc::Transform::new(&profile, size, self.gamma_size() as usize)?,
+                icc::Transform::new(&profile, size, self.gamma_size() as usize, wideness)?,
             ))
         } else {
             None
@@ -2842,7 +2854,10 @@ impl GammaProps {
             self.client_ramp.as_deref(),
         )?;
         self.profile = next;
-        info!("CRTC {:?} ICC profile: {path:?}", self.crtc);
+        info!(
+            "CRTC {:?} ICC profile: {path:?}, SDR gamut wideness: {wideness}",
+            self.crtc
+        );
         Ok(())
     }
 

@@ -4,6 +4,7 @@ use glam::{DMat3, DVec3};
 use lcms2::{ColorSpaceSignature, Profile, ProfileClassSignature, Tag, TagSignature::*};
 
 pub(super) struct Transform {
+    pub wideness: f64,
     pub degamma: Vec<[u16; 4]>,
     pub matrix: [u64; 9],
     pub gamma: Vec<[u16; 4]>,
@@ -27,8 +28,36 @@ fn sample(x: f32) -> u16 {
     (x.clamp(0., 1.) * 65535.).round() as u16
 }
 
+// Both matrices use the ICC D50 connection space. Interpolate xy chromaticities
+// and solve for primary intensities that preserve the source white point.
+fn gamut_matrix(src: DMat3, dest: DMat3, wideness: f64) -> Result<DMat3> {
+    ensure!(
+        (0.0..=1.0).contains(&wideness),
+        "invalid SDR gamut wideness"
+    );
+    if wideness == 0. {
+        return Ok(dest.inverse() * src);
+    }
+    if wideness == 1. {
+        return Ok(DMat3::IDENTITY);
+    }
+    let normalize = |v: DVec3| v / v.element_sum();
+    let primary = |a, b| normalize(a).lerp(normalize(b), wideness);
+    let primaries = DMat3::from_cols(
+        primary(src.x_axis, dest.x_axis),
+        primary(src.y_axis, dest.y_axis),
+        primary(src.z_axis, dest.z_axis),
+    );
+    ensure!(
+        primaries.determinant().abs() > 1e-8,
+        "invalid interpolated gamut"
+    );
+    let weights = primaries.inverse() * (src * DVec3::ONE);
+    Ok(dest.inverse() * primaries * DMat3::from_diagonal(weights))
+}
+
 impl Transform {
-    pub fn new(profile: &Profile, input: usize, output: usize) -> Result<Self> {
+    pub fn new(profile: &Profile, input: usize, output: usize, wideness: f64) -> Result<Self> {
         ensure!(
             (2..=65536).contains(&input) && (2..=65536).contains(&output),
             "invalid LUT sizes"
@@ -48,8 +77,7 @@ impl Transform {
         let srgb = Profile::new_srgb();
         let dest = colorants(profile)?;
         ensure!(dest.determinant().abs() > 1e-8, "singular ICC matrix");
-        // Both sets of colorants are already adapted to the D50 PCS.
-        let rows = (dest.inverse() * colorants(&srgb)?)
+        let rows = gamut_matrix(colorants(&srgb)?, dest, wideness)?
             .transpose()
             .to_cols_array();
         ensure!(
@@ -93,6 +121,7 @@ impl Transform {
             }
         }
         Ok(Self {
+            wideness,
             degamma,
             matrix,
             gamma,
@@ -157,11 +186,32 @@ mod tests {
     }
 
     #[test]
+    fn gamut_interpolation() {
+        let src = colorants(&Profile::new_srgb()).unwrap();
+        let dest = src
+            * DMat3::from_cols(
+                DVec3::new(1.2, -0.05, 0.),
+                DVec3::new(-0.2, 1.05, 0.),
+                DVec3::Z,
+            );
+        let strict = gamut_matrix(src, dest, 0.).unwrap();
+        let mid = gamut_matrix(src, dest, 0.5).unwrap();
+        assert!(strict.x_axis.x < mid.x_axis.x && mid.x_axis.x < 1.);
+        assert!((mid * DVec3::ONE).abs_diff_eq(DVec3::ONE, 1e-10));
+        assert_eq!(gamut_matrix(src, dest, 1.).unwrap(), DMat3::IDENTITY);
+        assert!(gamut_matrix(src, dest, 1.1).is_err());
+    }
+
+    #[test]
     fn compare_with_lcms() {
         let profile = std::env::var_os("NIRI_TEST_ICC")
             .map(|p| Profile::new_file(p).unwrap())
             .unwrap_or_else(Profile::new_srgb);
-        let t = Transform::new(&profile, 4096, 4096).unwrap();
+        let t = Transform::new(&profile, 4096, 4096, 0.).unwrap();
+        let native = Transform::new(&profile, 4096, 4096, 1.).unwrap();
+        assert_eq!(native.degamma, t.degamma);
+        assert_eq!(native.gamma, t.gamma);
+        assert_eq!(native.matrix, [1 << 32, 0, 0, 0, 1 << 32, 0, 0, 0, 1 << 32]);
         let reference = lcms2::Transform::<[u16; 3], [u16; 3]>::new(
             &Profile::new_srgb(),
             PixelFormat::RGB_16,

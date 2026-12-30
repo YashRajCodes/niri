@@ -1675,6 +1675,7 @@ mod tests {
                             ),
                         ),
                         icc_profile: None,
+                        sdr_gamut_wideness: None,
                         mode: Some(
                             Mode {
                                 custom: false,
@@ -1723,6 +1724,7 @@ mod tests {
                         position: None,
                         max_bpc: None,
                         icc_profile: None,
+                        sdr_gamut_wideness: None,
                         mode: Some(
                             Mode {
                                 custom: true,
@@ -1752,6 +1754,7 @@ mod tests {
                         position: None,
                         max_bpc: None,
                         icc_profile: None,
+                        sdr_gamut_wideness: None,
                         mode: None,
                         modeline: Some(
                             Modeline {
