@@ -396,9 +396,14 @@ pub struct SurfaceDmabufFeedback {
     pub scanout: DmabufFeedback,
 }
 
+mod icc;
+
 struct GammaProps {
     crtc: crtc::Handle,
     mode: GammaMode,
+    color: Option<(property::Handle, usize, property::Handle)>,
+    profile: Option<(String, icc::Transform)>,
+    client_ramp: Option<Vec<u16>>,
 }
 
 enum GammaMode {
@@ -1357,11 +1362,19 @@ impl Tty {
             .map_err(|err| debug!("couldn't get gamma properties: {err:?}"))
             .ok();
 
-        // Reset gamma in case it was set before.
+        // Clear inherited color state if there is no usable profile.
         if let Some(gamma_props) = &mut gamma_props {
-            if let Err(err) = gamma_props.set_gamma(&device.drm, None) {
-                debug!("couldn't reset gamma: {err:?}");
+            if let Err(err) = gamma_props.update_profile(&device.drm, config.icc_profile.as_deref())
+            {
+                warn!("cannot apply ICC profile: {err:#}");
             }
+            if gamma_props.profile.is_none() {
+                if let Err(err) = gamma_props.set_gamma(&device.drm, None) {
+                    debug!("couldn't reset gamma: {err:?}");
+                }
+            }
+        } else if config.icc_profile.is_some() {
+            warn!("ICC profile requested but no gamma properties available");
         }
 
         let surface = device
@@ -2463,6 +2476,16 @@ impl Tty {
                     continue;
                 }
 
+                if let Some(props) = &mut surface.gamma_props {
+                    if let Err(err) =
+                        props.update_profile(&device.drm, config.icc_profile.as_deref())
+                    {
+                        warn!(
+                            "cannot apply ICC profile for {}: {err:#}",
+                            surface.name.connector
+                        );
+                    }
+                }
                 let mut mode = None;
                 if let Some(modeline) = &config.modeline {
                     match calculate_drm_mode_from_modeline(modeline) {
@@ -2698,6 +2721,8 @@ impl GammaProps {
     fn new(device: &DrmDevice, crtc: crtc::Handle) -> anyhow::Result<Self> {
         let mut gamma_lut = None;
         let mut gamma_lut_size = None;
+        let mut degamma = None;
+        let mut degamma_size = None;
         let mut ctm = None;
 
         let props = device
@@ -2713,6 +2738,8 @@ impl GammaProps {
             };
 
             match name {
+                "DEGAMMA_LUT" => degamma = Some(prop),
+                "DEGAMMA_LUT_SIZE" => degamma_size = Some(value as usize),
                 "GAMMA_LUT" => {
                     if matches!(info.value_type(), property::ValueType::Blob) {
                         gamma_lut = Some(prop);
@@ -2765,7 +2792,17 @@ impl GammaProps {
             }
         };
 
-        Ok(Self { crtc, mode })
+        let color = degamma
+            .zip(degamma_size)
+            .zip(ctm)
+            .map(|((d, n), c)| (d, n, c));
+        Ok(Self {
+            crtc,
+            mode,
+            color,
+            profile: None,
+            client_ramp: None,
+        })
     }
 
     fn gamma_size(&self) -> u32 {
@@ -2776,7 +2813,110 @@ impl GammaProps {
         }
     }
 
+    fn update_profile(&mut self, device: &DrmDevice, path: Option<&str>) -> anyhow::Result<()> {
+        if self.profile.as_ref().map(|p| p.0.as_str()) == path {
+            return Ok(());
+        }
+        let (_, size, _) = self.color.context("missing DEGAMMA_LUT or CTM")?;
+        let next = if let Some(path) = path {
+            let profile =
+                lcms2::Profile::new_file(path).with_context(|| format!("opening {path}"))?;
+            Some((
+                path.to_owned(),
+                icc::Transform::new(&profile, size, self.gamma_size() as usize)?,
+            ))
+        } else {
+            None
+        };
+        self.commit_color(
+            device,
+            next.as_ref().map(|p| &p.1),
+            self.client_ramp.as_deref(),
+        )?;
+        self.profile = next;
+        info!("CRTC {:?} ICC profile: {path:?}", self.crtc);
+        Ok(())
+    }
+
+    fn commit_color(
+        &self,
+        device: &DrmDevice,
+        transform: Option<&icc::Transform>,
+        ramp: Option<&[u16]>,
+    ) -> anyhow::Result<()> {
+        let (degamma, _, ctm) = self.color.context("missing color properties")?;
+        let GammaMode::Lut {
+            gamma_lut,
+            gamma_lut_size,
+            ..
+        } = self.mode
+        else {
+            bail!("missing GAMMA_LUT")
+        };
+        let mut req = AtomicModeReq::new();
+        let mut blobs = Vec::new();
+        let result = (|| -> anyhow::Result<()> {
+            let mut set = |prop, data: &mut [u8]| -> anyhow::Result<()> {
+                let id = if data.is_empty() {
+                    0
+                } else {
+                    let id = u64::from(
+                        drm_ffi::mode::create_property_blob(device.as_fd(), data)?.blob_id,
+                    );
+                    blobs.push(id);
+                    id
+                };
+                req.add_property(self.crtc, prop, property::Value::Blob(id).into());
+                Ok(())
+            };
+            if let Some(t) = transform {
+                set(degamma, bytemuck::cast_slice_mut(&mut t.degamma.clone()))?;
+                set(ctm, bytemuck::bytes_of_mut(&mut t.matrix.clone()))?;
+                set(
+                    gamma_lut,
+                    bytemuck::cast_slice_mut(&mut icc::compose(&t.gamma, ramp)?),
+                )?;
+            } else {
+                set(degamma, &mut [])?;
+                set(ctm, &mut [])?;
+                let n = gamma_lut_size as usize;
+                let mut data = Vec::new();
+                if let Some(r) = ramp {
+                    ensure!(r.len() == 3 * n, "wrong gamma length");
+                    data.extend((0..n).map(|i| [r[i], r[n + i], r[2 * n + i], 0]));
+                }
+                set(gamma_lut, bytemuck::cast_slice_mut(&mut data))?;
+            }
+            device.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)?;
+            Ok(())
+        })();
+        for id in blobs {
+            if let Err(err) = device.destroy_property_blob(id) {
+                warn!("destroying color blob: {err:?}");
+            }
+        }
+        result
+    }
+
     fn set_gamma(&mut self, device: &DrmDevice, gamma: Option<Vec<u16>>) -> anyhow::Result<()> {
+        if self.color.is_some() && matches!(self.mode, GammaMode::Lut { .. }) {
+            self.commit_color(
+                device,
+                self.profile.as_ref().map(|p| &p.1),
+                gamma.as_deref(),
+            )?;
+            self.client_ramp = gamma;
+        } else {
+            self.set_plain_gamma(device, gamma)?;
+        }
+        Ok(())
+    }
+
+    fn set_plain_gamma(
+        &mut self,
+        device: &DrmDevice,
+        gamma: Option<Vec<u16>>,
+    ) -> anyhow::Result<()> {
         let _span = tracy_client::span!("GammaProps::set_gamma");
 
         let (prop, prop_name) = match &mut self.mode {
@@ -2893,7 +3033,13 @@ impl GammaProps {
         Ok(())
     }
 
-    fn restore_gamma(&self, device: &DrmDevice) -> anyhow::Result<()> {
+    fn restore_gamma(&mut self, device: &DrmDevice) -> anyhow::Result<()> {
+        if let Some((_, transform)) = &self.profile {
+            return self.commit_color(device, Some(transform), self.client_ramp.as_deref());
+        }
+        if self.color.is_some() && matches!(self.mode, GammaMode::Lut { .. }) {
+            return self.commit_color(device, None, self.client_ramp.as_deref());
+        }
         let _span = tracy_client::span!("GammaProps::restore_gamma");
 
         match &self.mode {
