@@ -1231,6 +1231,7 @@ mod tests {
             }
 
             output "eDP-1" {
+                sdr-transfer-function "gamma22"
                 focus-at-startup
                 scale 2
                 transform "flipped-90"
@@ -1676,6 +1677,7 @@ mod tests {
                         ),
                         icc_profile: None,
                         sdr_gamut_wideness: None,
+                        sdr_transfer_function: Gamma22,
                         mode: Some(
                             Mode {
                                 custom: false,
@@ -1725,6 +1727,7 @@ mod tests {
                         max_bpc: None,
                         icc_profile: None,
                         sdr_gamut_wideness: None,
+                        sdr_transfer_function: Srgb,
                         mode: Some(
                             Mode {
                                 custom: true,
@@ -1755,6 +1758,7 @@ mod tests {
                         max_bpc: None,
                         icc_profile: None,
                         sdr_gamut_wideness: None,
+                        sdr_transfer_function: Srgb,
                         mode: None,
                         modeline: Some(
                             Modeline {

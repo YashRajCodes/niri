@@ -2,9 +2,11 @@
 use anyhow::{ensure, Result};
 use glam::{DMat3, DVec3};
 use lcms2::{ColorSpaceSignature, Profile, ProfileClassSignature, Tag, TagSignature::*};
+use niri_config::output::SdrTransferFunction;
 
 pub(super) struct Transform {
     pub wideness: f64,
+    pub transfer: SdrTransferFunction,
     pub degamma: Vec<[u16; 4]>,
     pub matrix: [u64; 9],
     pub gamma: Vec<[u16; 4]>,
@@ -57,7 +59,13 @@ fn gamut_matrix(src: DMat3, dest: DMat3, wideness: f64) -> Result<DMat3> {
 }
 
 impl Transform {
-    pub fn new(profile: &Profile, input: usize, output: usize, wideness: f64) -> Result<Self> {
+    pub fn new(
+        profile: &Profile,
+        input: usize,
+        output: usize,
+        wideness: f64,
+        transfer: SdrTransferFunction,
+    ) -> Result<Self> {
         ensure!(
             (2..=65536).contains(&input) && (2..=65536).contains(&output),
             "invalid LUT sizes"
@@ -93,7 +101,11 @@ impl Transform {
         };
         let degamma = (0..input)
             .map(|i| {
-                let y = sample(decode.eval(i as f32 / (input - 1) as f32));
+                let x = i as f32 / (input - 1) as f32;
+                let y = sample(match transfer {
+                    SdrTransferFunction::Srgb => decode.eval(x),
+                    SdrTransferFunction::Gamma22 => x.powf(2.2),
+                });
                 [y, y, y, 0]
             })
             .collect();
@@ -122,6 +134,7 @@ impl Transform {
         }
         Ok(Self {
             wideness,
+            transfer,
             degamma,
             matrix,
             gamma,
@@ -150,23 +163,33 @@ pub(super) fn compose(base: &[[u16; 4]], ramp: Option<&[u16]>) -> Result<Vec<[u1
 
 // A 256-entry LUT selects amdgpu's legacy mode. The driver decodes sRGB
 // before the CTM and encodes it again before applying this table.
-pub(super) fn amd_legacy_gamma(linear: &[[u16; 4]]) -> Vec<[u16; 4]> {
-    (0..256)
-        .map(|i| {
-            let x = i as f64 / 255.;
-            let y = if x <= 0.04045 {
-                x / 12.92
-            } else {
-                ((x + 0.055) / 1.055).powf(2.4)
-            };
-            let pos = y * (linear.len() - 1) as f64;
-            let j = (pos as usize).min(linear.len() - 2);
-            let f = pos - j as f64;
-            std::array::from_fn(|ch| {
-                ((1. - f) * linear[j][ch] as f64 + f * linear[j + 1][ch] as f64).round() as u16
+impl Transform {
+    pub(super) fn amd_legacy_gamma(&self, linear: &[[u16; 4]]) -> Result<Vec<[u16; 4]>> {
+        // A different decode can only be moved past the fixed sRGB stages
+        // when the CTM doesn't mix channels.
+        ensure!(
+            self.transfer == SdrTransferFunction::Srgb || self.wideness == 1.,
+            "gamma22 requires sdr-gamut-wideness 1.0 on AMD without DEGAMMA_LUT"
+        );
+        Ok((0..256)
+            .map(|i| {
+                let x = i as f64 / 255.;
+                let y = if self.transfer == SdrTransferFunction::Gamma22 {
+                    x.powf(2.2)
+                } else if x <= 0.04045 {
+                    x / 12.92
+                } else {
+                    ((x + 0.055) / 1.055).powf(2.4)
+                };
+                let pos = y * (linear.len() - 1) as f64;
+                let j = (pos as usize).min(linear.len() - 2);
+                let f = pos - j as f64;
+                std::array::from_fn(|ch| {
+                    ((1. - f) * linear[j][ch] as f64 + f * linear[j + 1][ch] as f64).round() as u16
+                })
             })
-        })
-        .collect()
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -207,8 +230,28 @@ mod tests {
         let profile = std::env::var_os("NIRI_TEST_ICC")
             .map(|p| Profile::new_file(p).unwrap())
             .unwrap_or_else(Profile::new_srgb);
-        let t = Transform::new(&profile, 4096, 4096, 0.).unwrap();
-        let native = Transform::new(&profile, 4096, 4096, 1.).unwrap();
+        let t = Transform::new(&profile, 4096, 4096, 0., SdrTransferFunction::Srgb).unwrap();
+        let native = Transform::new(&profile, 4096, 4096, 1., SdrTransferFunction::Srgb).unwrap();
+        let lookup = |table: &[[u16; 4]], ch: usize, x: f64| {
+            let pos = x.clamp(0., 1.) * (table.len() - 1) as f64;
+            let i = (pos as usize).min(table.len() - 2);
+            let f = pos - i as f64;
+            ((1. - f) * table[i][ch] as f64 + f * table[i + 1][ch] as f64) / 65535.
+        };
+        let power = Transform::new(&profile, 4096, 4096, 1., SdrTransferFunction::Gamma22).unwrap();
+        assert_eq!(power.matrix, native.matrix);
+        assert_eq!(power.gamma, native.gamma);
+        let lut = power.amd_legacy_gamma(&power.gamma).unwrap();
+        for (i, rgb) in lut.iter().enumerate() {
+            let x = (i as f64 / 255.).powf(2.2);
+            for ch in 0..3 {
+                assert!((lookup(&power.degamma, ch, i as f64 / 255.) - x).abs() < 0.00002);
+                assert!((rgb[ch] as f64 - lookup(&power.gamma, ch, x) * 65535.).abs() <= 1.);
+            }
+        }
+        eprintln!("Gamma22 gray 16: {:?}", lut[16].map(|x| x / 257));
+        let mixed = Transform::new(&profile, 4096, 4096, 0., SdrTransferFunction::Gamma22).unwrap();
+        assert!(mixed.amd_legacy_gamma(&mixed.gamma).is_err());
         assert_eq!(native.degamma, t.degamma);
         assert_eq!(native.gamma, t.gamma);
         assert_eq!(native.matrix, [1 << 32, 0, 0, 0, 1 << 32, 0, 0, 0, 1 << 32]);
@@ -220,16 +263,10 @@ mod tests {
             Intent::RelativeColorimetric,
         )
         .unwrap();
-        let lookup = |table: &[[u16; 4]], ch: usize, x: f64| {
-            let pos = x.clamp(0., 1.) * (table.len() - 1) as f64;
-            let i = (pos as usize).min(table.len() - 2);
-            let f = pos - i as f64;
-            ((1. - f) * table[i][ch] as f64 + f * table[i + 1][ch] as f64) / 65535.
-        };
         let matrix = t.matrix.map(|v| {
             (v & (u64::MAX >> 1)) as f64 / 4294967296. * if v >> 63 == 0 { 1. } else { -1. }
         });
-        let legacy = amd_legacy_gamma(&t.gamma);
+        let legacy = t.amd_legacy_gamma(&t.gamma).unwrap();
         assert_eq!(legacy.len(), 256);
         let mut legacy_worst = 0f64;
         let mut worst = 0f64;

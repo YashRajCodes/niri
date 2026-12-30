@@ -47,6 +47,13 @@ pub struct Modeline {
     pub vsync_polarity: niri_ipc::VSyncPolarity,
 }
 
+#[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SdrTransferFunction {
+    #[default]
+    Srgb,
+    Gamma22,
+}
+
 #[derive(knuffel::Decode, Debug, Clone, PartialEq)]
 pub struct Output {
     #[knuffel(child)]
@@ -66,6 +73,9 @@ pub struct Output {
     /// Widen SDR primaries from sRGB (0) to the ICC display gamut (1).
     #[knuffel(child, unwrap(argument))]
     pub sdr_gamut_wideness: Option<FloatOrInt<0, 1>>,
+    /// Decode SDR pixels before applying the output ICC profile.
+    #[knuffel(child, unwrap(argument), default)]
+    pub sdr_transfer_function: SdrTransferFunction,
     #[knuffel(child)]
     pub mode: Option<Mode>,
     #[knuffel(child)]
@@ -114,6 +124,7 @@ impl Default for Output {
             max_bpc: None,
             icc_profile: None,
             sdr_gamut_wideness: None,
+            sdr_transfer_function: Default::default(),
             mode: None,
             modeline: None,
             variable_refresh_rate: None,

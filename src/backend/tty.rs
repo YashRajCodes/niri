@@ -1368,6 +1368,7 @@ impl Tty {
                 &device.drm,
                 config.icc_profile.as_deref(),
                 config.sdr_gamut_wideness.map_or(0., |v| v.0),
+                config.sdr_transfer_function,
             ) {
                 warn!("cannot apply ICC profile: {err:#}");
             }
@@ -2484,6 +2485,7 @@ impl Tty {
                         &device.drm,
                         config.icc_profile.as_deref(),
                         config.sdr_gamut_wideness.map_or(0., |v| v.0),
+                        config.sdr_transfer_function,
                     ) {
                         warn!(
                             "cannot apply ICC profile for {}: {err:#}",
@@ -2830,9 +2832,13 @@ impl GammaProps {
         device: &DrmDevice,
         path: Option<&str>,
         wideness: f64,
+        transfer: niri_config::output::SdrTransferFunction,
     ) -> anyhow::Result<()> {
-        if self.profile.as_ref().map(|p| (p.0.as_str(), p.1.wideness))
-            == path.map(|p| (p, wideness))
+        if self
+            .profile
+            .as_ref()
+            .map(|p| (p.0.as_str(), p.1.wideness, p.1.transfer))
+            == path.map(|p| (p, wideness, transfer))
         {
             return Ok(());
         }
@@ -2843,7 +2849,13 @@ impl GammaProps {
                 lcms2::Profile::new_file(path).with_context(|| format!("opening {path}"))?;
             Some((
                 path.to_owned(),
-                icc::Transform::new(&profile, size, self.gamma_size() as usize, wideness)?,
+                icc::Transform::new(
+                    &profile,
+                    size,
+                    self.gamma_size() as usize,
+                    wideness,
+                    transfer,
+                )?,
             ))
         } else {
             None
@@ -2855,7 +2867,7 @@ impl GammaProps {
         )?;
         self.profile = next;
         info!(
-            "CRTC {:?} ICC profile: {path:?}, SDR gamut wideness: {wideness}",
+            "CRTC {:?} ICC profile: {path:?}, SDR gamut wideness: {wideness}, transfer: {transfer:?}",
             self.crtc
         );
         Ok(())
@@ -2897,7 +2909,7 @@ impl GammaProps {
                 if let Some((degamma, _)) = input {
                     set(degamma, bytemuck::cast_slice_mut(&mut t.degamma.clone()))?;
                 } else {
-                    gamma = icc::amd_legacy_gamma(&gamma);
+                    gamma = t.amd_legacy_gamma(&gamma)?;
                 }
                 set(ctm, bytemuck::bytes_of_mut(&mut t.matrix.clone()))?;
                 set(gamma_lut, bytemuck::cast_slice_mut(&mut gamma))?;
